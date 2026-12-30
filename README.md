@@ -8,7 +8,7 @@ The trick was to set the position for the **next** thermostat state, then change
 
 [**Import the script blueprint**](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FNoozz4%2Fsonoff-trv-zbt-valve-control%2Fblob%2Fmain%2Ftrv_zbt_position.yaml) · [Review the YAML](trv_zbt_position.yaml)
 
-**Experimental.** The switching method was tested on one physical TRV. The packaged script was checked with Home Assistant's action validator and a local simulation. It has not been run on a physical valve. Supervise the first run. A nonzero idle position can keep heating the room. A zero command can leave both positions at zero. Settings persist if Home Assistant stops.
+**Experimental.** The switching method was tested on one physical TRV. We validated the actions in Home Assistant, simulated both modes locally and ran the Battery Saver sequence with real entity bindings on one TRV-ZBT using raw feedback. Supervise the first run. A nonzero idle position can keep heating the room. A zero command can leave both positions at zero. Settings persist if Home Assistant stops.
 
 ### Setup
 
@@ -18,9 +18,35 @@ The trick was to set the position for the **next** thermostat state, then change
 4. Select the thermostat, heating position, idle position, smart temperature control and opening sensor for **the same device**. Enter the exact MQTT state topic, for example `zigbee2mqtt/Radiator`. Enable the native option only for the native sensor. A standalone raw sensor cannot be matched to the device automatically.
 5. Choose low and high setpoints comfortably below and above the current room temperature. Allow for thermostat hysteresis. Choose a normal manual setpoint for Release. Save the script and replace the example entity ID below with yours.
 
+### Battery Saver
+
+Enable **Battery Saver** when creating or editing the script. It defaults to off for compatibility. Re-import the blueprint to update an existing installation. The public action still accepts a whole percentage from 0 to 100.
+
+- **Minimum interval** defaults to 60 seconds after the opening sensor last changed. Requests above zero inside that interval are skipped, with a reason in the script trace. They are not retried automatically. Use 0 seconds to disable this limit. A sensor update after startup can also start the interval.
+- **Zero and Release** bypass the interval. They still require the normal safety checks and can take time to complete. Zero is a control request, not an emergency shutoff.
+- **Fewer writes.** A matching opening and active setting need no new command. If the inactive setting already matches, the script only switches the setpoint.
+- **Fewer reads.** With valid feedback the script uses the current sensor value, then waits up to 25 seconds for the expected state, setpoint and opening. If needed, it sends one read per transition and waits up to nine more seconds. Missing initial feedback can trigger one initial read. Release includes a final check. Independent polling automations can still generate Zigbee traffic.
+
+Use reliable, up-to-date feedback. A stale numeric sensor can suppress a needed command. Monitor the first run, especially if using a standalone MQTT sensor. This mode aims to reduce redundant traffic and motion. We have not measured power consumption or battery lifetime.
+
+#### Physical test with the 60-second interval
+
+These are service calls recorded in the script traces. The installation already polled the opening about 15 seconds after a change of heating state. Independent automation traffic is excluded.
+
+| Request | Reported result | Position writes | Setpoint writes | Script MQTT reads |
+|---|---:|---:|---:|---:|
+| 10% from closed | 10% | 1 | 1 | 0 |
+| 10% again inside interval | 10% | 0 | 0 | 0 |
+| 11% inside interval | 10% | 0 | 0 | 0 |
+| 11% after interval | 11% | 1 | 1 | 0 |
+| 10% after interval | 10% | 0 | 1 | 0 |
+| 0% immediately afterwards | 0% | 2 | 1 | 0 |
+
+The return to 10% reused the stored heating position. Closure was confirmed about 22 seconds after the zero request. These timings include feedback latency. The trial used the blueprint sequence expanded with test inputs and manual Heat mode. The device was restored to its previous settings afterwards.
+
 ### Run
 
-In **Developer Tools → Actions**, run one call at a time. Wait for the script to finish and check the reported opening before the next request. The script ignores overlapping calls.
+In **Developer Tools → Actions**, run one call at a time. Wait for the script to finish and check the reported opening before the next request. Home Assistant runs calls in order, with up to 10 running and queued combined. Avoid bursts. A queued close must wait for earlier calls.
 
 ```yaml
 action: script.radiator_valve
@@ -42,7 +68,7 @@ This is a one-shot command. It does not continuously maintain the requested perc
 
 ### Feedback and recovery
 
-The script checks the number setting, thermostat action, setpoint and opening sensor. It retries the position read up to eight times per transition. MQTT state can be cached. A matching value alone cannot prove a fresh response or physical movement.
+The script checks the number setting, thermostat action, setpoint and opening sensor. With Battery Saver off, it requests up to eight position reads per transition. MQTT state can be cached. A matching value alone cannot prove a fresh response or physical movement.
 
 If a transition fails, the script attempts to restore 100/0 and the normal setpoint, then signals an error. Check the script trace and the actual device. A disconnected device, stopped script or Home Assistant restart can prevent recovery. If necessary, manually restore both position numbers and the normal temperature, then verify the opening after a state transition. A setting change alone may leave the old position active.
 

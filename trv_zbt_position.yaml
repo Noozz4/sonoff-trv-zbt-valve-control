@@ -1,0 +1,309 @@
+blueprint:
+  name: SONOFF TRV-ZBT • Set valve opening
+  description: >-
+    Experimental, tested method on firmware 1.1.6. Use manual Heat with adaptive
+    control off. Select all five entities from the same TRV. A successful command
+    leaves the new settings in place, even in idle. Use Release to return to
+    standard 100/0 control at your chosen normal temperature. Supervise use.
+  domain: script
+  source_url: https://github.com/Noozz4/sonoff-trv-zbt-valve-control/blob/main/trv_zbt_position.yaml
+  input:
+    trv:
+      name: Thermostat
+      selector:
+        entity: {domain: climate}
+    heating:
+      name: Heating valve position
+      selector:
+        entity: {domain: number}
+    idle:
+      name: Idle valve position
+      selector:
+        entity: {domain: number}
+    adaptive:
+      name: Smart temperature control
+      selector:
+        entity: {domain: switch}
+    opening:
+      name: Reported opening (%) — native valve_opening or raw sensor
+      selector:
+        entity: {domain: sensor}
+    topic:
+      name: Zigbee2MQTT device topic
+      description: Full state topic, e.g. zigbee2mqtt/Radiator. Used only for reading 0x6040.
+      selector:
+        text: {}
+    native:
+      name: Use native valve_opening
+      description: Enable for the native Zigbee2MQTT sensor. Leave off for the raw sensor.
+      default: false
+      selector:
+        boolean: {}
+    low:
+      name: Setpoint to enter idle (°C)
+      default: 15
+      selector:
+        number: {min: 5, max: 29, step: 0.5}
+    high:
+      name: Setpoint to enter heating (°C)
+      default: 22
+      selector:
+        number: {min: 6, max: 30, step: 0.5}
+    normal:
+      name: Normal manual setpoint on release or recovery (°C)
+      default: 19
+      selector:
+        number: {min: 5, max: 30, step: 0.5}
+
+mode: single
+fields:
+  position:
+    name: Valve opening
+    description: Whole percent, 0 to 100. Ignored for Release.
+    selector:
+      number: {min: 0, max: 100, step: 1, unit_of_measurement: "%"}
+  release:
+    name: Release to normal manual heating
+    default: false
+    selector:
+      boolean: {}
+
+sequence:
+  - variables:
+      trv: !input trv
+      heating: !input heating
+      idle: !input idle
+      adaptive: !input adaptive
+      opening: !input opening
+      topic: !input topic
+      native: !input native
+      low: !input low
+      high: !input high
+      normal: !input normal
+      reset: "{{ release | default(false) | bool(false) }}"
+      pct: "{{ 0 if reset else position | default(-1) | int(-1) }}"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not reset and (position is not defined or position is boolean
+             or not is_number(position) or position | float(-1) != pct or not 0 <= pct <= 100) }}
+    then:
+      - stop: Supply an integer position from 0 to 100 or use release.
+        error: true
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not device_id(trv) or heating == idle or
+             device_id(heating) != device_id(trv) or device_id(idle) != device_id(trv)
+             or device_id(adaptive) != device_id(trv)
+             or (device_id(opening) and device_id(opening) != device_id(trv))
+             or state_attr(trv,'temperature_unit') != '°C' or not is_state(trv,'heat')
+             or not is_state(adaptive,'off') or not is_number(states(heating))
+             or not is_number(states(idle)) or normal < state_attr(trv,'min_temp') | float(5)
+             or normal > state_attr(trv,'max_temp') | float(30) }}
+    then:
+      - stop: Check entity pairing, availability, manual Heat mode, Celsius and adaptive control.
+        error: true
+  - if:
+      - condition: template
+        value_template: >-
+          {{ not reset or (low < state_attr(trv,'current_temperature') | float(-100) < high
+             and states(opening) | float(-1) > 0
+             and state_attr(trv,'hvac_action') in ['idle','heating']) }}
+    then:
+      - if:
+          - condition: template
+            value_template: >-
+              {{ not topic | trim or '+' in topic or '#' in topic or topic.endswith(('/set','/get'))
+                 or low < state_attr(trv,'min_temp') | float(5)
+                 or high > state_attr(trv,'max_temp') | float(30)
+                 or not low < state_attr(trv,'current_temperature') | float(-100) < high
+                 or state_attr(trv,'hvac_action') not in ['idle','heating'] }}
+        then:
+          - stop: Check MQTT topic, setpoint limits and room temperature. Low and high must bracket the room temperature.
+            error: true
+      - choose:
+          - conditions: "{{ native }}"
+            sequence:
+              - action: mqtt.publish
+                continue_on_error: true
+                data:
+                  topic: "{{ topic }}/get"
+                  payload: '{"valve_opening":""}'
+        default:
+          - action: mqtt.publish
+            continue_on_error: true
+            data:
+              topic: "{{ topic }}/set"
+              payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+      - delay: "00:00:03"
+      - variables:
+          initial: "{{ states(opening) | float(-1) }}"
+          active: "{{ state_attr(trv,'hvac_action') }}"
+      - if:
+          - condition: template
+            value_template: "{{ not 0 <= initial <= 100 or active not in ['idle','heating'] }}"
+        then:
+          - stop: No valid opening or thermostat state. Check feedback.
+            error: true
+      - if:
+          - condition: template
+            value_template: "{{ initial == pct and pct != 0 and states(heating if active == 'heating' else idle) | float(-1) == pct }}"
+        then:
+          - stop: Already at the requested opening.
+      # For zero from an open idle state, first enter heating at the
+      # existing opening. This avoids relying on heating_position=0.
+      - variables:
+          steps: >-
+            {{ [initial | int, 0] if pct == 0 and active == 'idle' and initial > 0 else [pct] }}
+      - repeat:
+          for_each: "{{ steps }}"
+          sequence:
+            - variables:
+                want: "{{ repeat.item | int }}"
+                to_heat: "{{ want > 0 and state_attr(trv,'hvac_action') == 'idle' }}"
+                setting: "{{ heating if to_heat else idle }}"
+                expected: "{{ 'heating' if to_heat else 'idle' }}"
+                setpoint: "{{ high if to_heat else low }}"
+            - action: number.set_value
+              continue_on_error: true
+              target:
+                entity_id: "{{ setting }}"
+              data:
+                value: "{{ want }}"
+            - wait_template: "{{ states(setting) | float(-1) == want }}"
+              timeout: "00:00:10"
+              continue_on_timeout: true
+            - variables:
+                accepted: "{{ wait.completed }}"
+            - if:
+                - condition: template
+                  value_template: "{{ accepted and is_state(trv,'heat') and is_state(adaptive,'off') }}"
+              then:
+                - action: climate.set_temperature
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ trv }}"
+                  data:
+                    temperature: "{{ setpoint }}"
+                - repeat:
+                    sequence:
+                      - delay: "00:00:02"
+                      - choose:
+                          - conditions: "{{ native }}"
+                            sequence:
+                              - action: mqtt.publish
+                                continue_on_error: true
+                                data:
+                                  topic: "{{ topic }}/get"
+                                  payload: '{"valve_opening":""}'
+                        default:
+                          - action: mqtt.publish
+                            continue_on_error: true
+                            data:
+                              topic: "{{ topic }}/set"
+                              payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+                      - delay: "00:00:02"
+                    until:
+                      - condition: template
+                        value_template: >-
+                          {{ repeat.index >= 8 or
+                             (state_attr(trv,'hvac_action') == expected and states(opening) | float(-1) == want
+                             and state_attr(trv,'temperature') | float(-1) == setpoint) }}
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ not accepted or not is_state(trv,'heat') or not is_state(adaptive,'off')
+                       or state_attr(trv,'hvac_action') != expected or states(opening) | float(-1) != want
+                       or state_attr(trv,'temperature') | float(-1) != setpoint
+                       or states(setting) | float(-1) != want }}
+              then:
+                - action: number.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: !input idle
+                  data: {value: 0}
+                - action: number.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: !input heating
+                  data: {value: 100}
+                - action: climate.set_temperature
+                  continue_on_error: true
+                  target:
+                    entity_id: !input trv
+                  data:
+                    temperature: !input normal
+                - stop: Position unconfirmed. Attempted 100/0 and normal temperature. Verify the device now.
+                  error: true
+      - if:
+          - condition: template
+            value_template: "{{ pct == 0 and not reset }}"
+        then:
+          - action: number.set_value
+            target:
+              entity_id: !input heating
+            data: {value: 0}
+          - wait_template: "{{ states(heating) | float(-1) == 0 }}"
+            timeout: "00:00:10"
+            continue_on_timeout: true
+          - if:
+              - condition: template
+                value_template: "{{ not wait.completed or states(opening) | float(-1) != 0 }}"
+            then:
+              - stop: Zero setting unconfirmed. Verify both positions and the TRV.
+                error: true
+      - if:
+          - condition: template
+            value_template: "{{ not reset }}"
+        then:
+          - stop: Requested opening confirmed.
+  - action: number.set_value
+    continue_on_error: true
+    target:
+      entity_id: !input idle
+    data: {value: 0}
+  - action: number.set_value
+    continue_on_error: true
+    target:
+      entity_id: !input heating
+    data: {value: 100}
+  - action: climate.set_temperature
+    continue_on_error: true
+    target:
+      entity_id: !input trv
+    data:
+      temperature: !input normal
+  - wait_template: >-
+      {{ states(idle) | float(-1) == 0 and states(heating) | float(-1) == 100
+         and state_attr(trv,'temperature') | float(-1) == normal }}
+    timeout: "00:00:15"
+    continue_on_timeout: true
+  - if:
+      - condition: template
+        value_template: "{{ not wait.completed }}"
+    then:
+      - stop: Release settings unconfirmed. Check the TRV manually.
+        error: true
+  - delay: "00:00:08"
+  - choose:
+      - conditions: "{{ native }}"
+        sequence:
+          - action: mqtt.publish
+            data:
+              topic: "{{ topic }}/get"
+              payload: '{"valve_opening":""}'
+    default:
+      - action: mqtt.publish
+        data:
+          topic: "{{ topic }}/set"
+          payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+  - delay: "00:00:03"
+  - if:
+      - condition: template
+        value_template: >-
+          {{ state_attr(trv,'hvac_action') not in ['idle','heating'] or
+             states(opening) | float(-1) != (0 if state_attr(trv,'hvac_action') == 'idle' else 100) }}
+    then:
+      - stop: Settings released but valve position differs. Supervise a heating and idle cycle and verify closure.
+        error: true

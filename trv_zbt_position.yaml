@@ -39,6 +39,18 @@ blueprint:
       default: false
       selector:
         boolean: {}
+    battery_saver:
+      name: Battery Saver
+      description: Skip redundant writes, limit nonzero changes and wait for feedback before one fallback read per transition.
+      default: false
+      selector:
+        boolean: {}
+    min_interval:
+      name: Battery Saver minimum interval (seconds)
+      description: Nonzero requests inside this interval after a reported change are skipped. Zero and Release bypass it.
+      default: 60
+      selector:
+        number: {min: 0, max: 900, step: 1, unit_of_measurement: s}
     low:
       name: Setpoint to enter idle (°C)
       default: 15
@@ -55,7 +67,8 @@ blueprint:
       selector:
         number: {min: 5, max: 30, step: 0.5}
 
-mode: single
+mode: queued
+max: 10
 fields:
   position:
     name: Valve opening
@@ -77,6 +90,8 @@ sequence:
       opening: !input opening
       topic: !input topic
       native: !input native
+      saver: !input battery_saver
+      interval: !input min_interval
       low: !input low
       high: !input high
       normal: !input normal
@@ -122,21 +137,32 @@ sequence:
         then:
           - stop: Check MQTT topic, setpoint limits and room temperature. Low and high must bracket the room temperature.
             error: true
-      - choose:
-          - conditions: "{{ native }}"
-            sequence:
+      - if:
+          - condition: template
+            value_template: >-
+              {{ saver and pct > 0 and is_number(states(opening)) and
+                 (as_timestamp(now()) - as_timestamp(states[opening].last_changed)) < interval }}
+        then:
+          - stop: Battery Saver interval active. Request skipped. Retry after the interval.
+      - if:
+          - condition: template
+            value_template: "{{ not saver or not is_number(states(opening)) }}"
+        then:
+          - choose:
+              - conditions: "{{ native }}"
+                sequence:
+                  - action: mqtt.publish
+                    continue_on_error: true
+                    data:
+                      topic: "{{ topic }}/get"
+                      payload: '{"valve_opening":""}'
+            default:
               - action: mqtt.publish
                 continue_on_error: true
                 data:
-                  topic: "{{ topic }}/get"
-                  payload: '{"valve_opening":""}'
-        default:
-          - action: mqtt.publish
-            continue_on_error: true
-            data:
-              topic: "{{ topic }}/set"
-              payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
-      - delay: "00:00:03"
+                  topic: "{{ topic }}/set"
+                  payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+          - delay: "00:00:03"
       - variables:
           initial: "{{ states(opening) | float(-1) }}"
           active: "{{ state_attr(trv,'hvac_action') }}"
@@ -148,7 +174,7 @@ sequence:
             error: true
       - if:
           - condition: template
-            value_template: "{{ initial == pct and pct != 0 and states(heating if active == 'heating' else idle) | float(-1) == pct }}"
+            value_template: "{{ not reset and initial == pct and ((pct != 0 and states(heating if active == 'heating' else idle) | float(-1) == pct) or (saver and pct == 0 and active == 'idle' and states(heating) | float(-1) == 0 and states(idle) | float(-1) == 0)) }}"
         then:
           - stop: Already at the requested opening.
       # For zero from an open idle state, first enter heating at the
@@ -165,12 +191,16 @@ sequence:
                 setting: "{{ heating if to_heat else idle }}"
                 expected: "{{ 'heating' if to_heat else 'idle' }}"
                 setpoint: "{{ high if to_heat else low }}"
-            - action: number.set_value
-              continue_on_error: true
-              target:
-                entity_id: "{{ setting }}"
-              data:
-                value: "{{ want }}"
+            - if:
+                - condition: template
+                  value_template: "{{ not saver or states(setting) | float(-1) != want }}"
+              then:
+                - action: number.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: "{{ setting }}"
+                  data:
+                    value: "{{ want }}"
             - wait_template: "{{ states(setting) | float(-1) == want }}"
               timeout: "00:00:10"
               continue_on_timeout: true
@@ -186,30 +216,64 @@ sequence:
                     entity_id: "{{ trv }}"
                   data:
                     temperature: "{{ setpoint }}"
-                - repeat:
-                    sequence:
-                      - delay: "00:00:02"
-                      - choose:
-                          - conditions: "{{ native }}"
-                            sequence:
+                - if:
+                    - condition: template
+                      value_template: "{{ saver }}"
+                  then:
+                    - wait_template: >-
+                        {{ state_attr(trv,'hvac_action') == expected and states(opening) | float(-1) == want
+                           and state_attr(trv,'temperature') | float(-1) == setpoint }}
+                      timeout: "00:00:25"
+                      continue_on_timeout: true
+                    - if:
+                        - condition: template
+                          value_template: "{{ not wait.completed }}"
+                      then:
+                        - choose:
+                            - conditions: "{{ native }}"
+                              sequence:
+                                - action: mqtt.publish
+                                  continue_on_error: true
+                                  data:
+                                    topic: "{{ topic }}/get"
+                                    payload: '{"valve_opening":""}'
+                          default:
+                            - action: mqtt.publish
+                              continue_on_error: true
+                              data:
+                                topic: "{{ topic }}/set"
+                                payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+                        - delay: "00:00:03"
+                        - wait_template: >-
+                            {{ state_attr(trv,'hvac_action') == expected and states(opening) | float(-1) == want
+                               and state_attr(trv,'temperature') | float(-1) == setpoint }}
+                          timeout: "00:00:06"
+                          continue_on_timeout: true
+                  else:
+                    - repeat:
+                        sequence:
+                          - delay: "00:00:02"
+                          - choose:
+                              - conditions: "{{ native }}"
+                                sequence:
+                                  - action: mqtt.publish
+                                    continue_on_error: true
+                                    data:
+                                      topic: "{{ topic }}/get"
+                                      payload: '{"valve_opening":""}'
+                            default:
                               - action: mqtt.publish
                                 continue_on_error: true
                                 data:
-                                  topic: "{{ topic }}/get"
-                                  payload: '{"valve_opening":""}'
-                        default:
-                          - action: mqtt.publish
-                            continue_on_error: true
-                            data:
-                              topic: "{{ topic }}/set"
-                              payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
-                      - delay: "00:00:02"
-                    until:
-                      - condition: template
-                        value_template: >-
-                          {{ repeat.index >= 8 or
-                             (state_attr(trv,'hvac_action') == expected and states(opening) | float(-1) == want
-                             and state_attr(trv,'temperature') | float(-1) == setpoint) }}
+                                  topic: "{{ topic }}/set"
+                                  payload: '{"read":{"cluster":"customSonoffTrvzbt","attributes":[24640],"state_property":"trv_position_raw"}}'
+                          - delay: "00:00:02"
+                        until:
+                          - condition: template
+                            value_template: >-
+                              {{ repeat.index >= 8 or
+                                 (state_attr(trv,'hvac_action') == expected and states(opening) | float(-1) == want
+                                 and state_attr(trv,'temperature') | float(-1) == setpoint) }}
             - if:
                 - condition: template
                   value_template: >-
@@ -240,10 +304,14 @@ sequence:
           - condition: template
             value_template: "{{ pct == 0 and not reset }}"
         then:
-          - action: number.set_value
-            target:
-              entity_id: !input heating
-            data: {value: 0}
+          - if:
+              - condition: template
+                value_template: "{{ not saver or states(heating) | float(-1) != 0 }}"
+            then:
+              - action: number.set_value
+                target:
+                  entity_id: !input heating
+                data: {value: 0}
           - wait_template: "{{ states(heating) | float(-1) == 0 }}"
             timeout: "00:00:10"
             continue_on_timeout: true

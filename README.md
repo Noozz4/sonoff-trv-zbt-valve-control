@@ -4,6 +4,66 @@ On one SONOFF TRV-ZBT running firmware **1.1.6**, we changed the reported valve 
 
 The trick was to set the position for the **next** thermostat state, then change the temperature setpoint to make the thermostat enter that state. This worked even when the idle position was higher than the heating position.
 
+## Set an opening from Home Assistant
+
+[**Import the script blueprint**](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FNoozz4%2Fsonoff-trv-zbt-valve-control%2Fblob%2Fmain%2Ftrv_zbt_position.yaml) · [Review the YAML](trv_zbt_position.yaml)
+
+**Experimental.** The switching method was tested on one physical TRV. The packaged script was checked with Home Assistant's action validator and a local simulation. It has not been run on a physical valve. Supervise the first run. A nonzero idle position can keep heating the room. A zero command can leave both positions at zero. Settings persist if Home Assistant stops.
+
+### Setup
+
+1. Use a SONOFF TRV-ZBT with firmware 1.1.6, Zigbee2MQTT, the Home Assistant MQTT integration and Celsius units. Record your original settings. Disable adaptive control, select manual **Heat** and pause any conflicting automations. Leave the room temperature sensor active.
+2. Enable the **Valve opening** diagnostic sensor if Zigbee2MQTT exposes it. Otherwise create the raw MQTT sensor below. Check that the sensor reports a number from 0 to 100. Do not select either of the two configurable position numbers as feedback.
+3. Import the blueprint and create one script per valve under **Settings → Automations & scenes → Blueprints**. For a manual install, save the YAML as `config/blueprints/script/Noozz4/trv_zbt_position.yaml` and reload scripts.
+4. Select the thermostat, heating position, idle position, smart temperature control and opening sensor for **the same device**. Enter the exact MQTT state topic, for example `zigbee2mqtt/Radiator`. Enable the native option only for the native sensor. A standalone raw sensor cannot be matched to the device automatically.
+5. Choose low and high setpoints comfortably below and above the current room temperature. Allow for thermostat hysteresis. Choose a normal manual setpoint for Release. Save the script and replace the example entity ID below with yours.
+
+### Run
+
+In **Developer Tools → Actions**, run one call at a time. Wait for the script to finish and check the reported opening before the next request. The script ignores overlapping calls.
+
+```yaml
+action: script.radiator_valve
+data:
+  position: 35
+```
+
+Use a whole percentage from **0 to 100**. A request changes the inactive position and switches the thermostat state using the configured low or high setpoint. For zero from an already open idle state, the script first requests heating at the current opening, then switches to idle at zero. After closure it sets both positions to zero. This special sequence is simulation-tested only.
+
+**Release** returns to manual Heat with 100% heating, 0% idle and the configured normal setpoint. It may close the valve first. It does not restore an earlier schedule, custom limits or adaptive mode. Restore those separately if needed.
+
+```yaml
+action: script.radiator_valve
+data:
+  release: true
+```
+
+This is a one-shot command. It does not continuously maintain the requested percentage. A room temperature change can switch the thermostat back to the other position. In particular, a high idle position may deliver heat above the target temperature. Do not use this as unattended temperature control.
+
+### Feedback and recovery
+
+The script checks the number setting, thermostat action, setpoint and opening sensor. It retries the position read up to eight times per transition. MQTT state can be cached. A matching value alone cannot prove a fresh response or physical movement.
+
+If a transition fails, the script attempts to restore 100/0 and the normal setpoint, then signals an error. Check the script trace and the actual device. A disconnected device, stopped script or Home Assistant restart can prevent recovery. If necessary, manually restore both position numbers and the normal temperature, then verify the opening after a state transition. A setting change alone may leave the old position active.
+
+### Optional raw MQTT sensor
+
+Skip this section for native feedback. Otherwise merge this entry into the existing `mqtt.sensor` list in `configuration.yaml`, change the topic to match the valve and give each sensor a distinct unique ID. Reload MQTT YAML or restart Home Assistant. The sensor may initially be unknown. The script requests a reading before the first change. To test it independently, publish the read payload in [Reading the valve opening](#reading-the-valve-opening).
+
+```yaml
+mqtt:
+  sensor:
+    - name: Radiator valve opening
+      unique_id: radiator_trv_zbt_opening
+      state_topic: "zigbee2mqtt/Radiator"
+      unit_of_measurement: "%"
+      state_class: measurement
+      value_template: >-
+        {% set raw = value_json.get('trv_position_raw') %}
+        {% set x = raw.get('24640') if raw is mapping else none %}
+        {{ x if x is number and 0 <= x <= 100 else none }}
+```
+
 ## What we measured
 
 - SONOFF **TRV-ZBT**, firmware 1.1.6 (OTA file version 4358), Zigbee2MQTT 2.14.4, Home Assistant, external temperature sensor.

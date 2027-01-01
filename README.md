@@ -1,21 +1,57 @@
 # SONOFF TRV-ZBT valve position control with Zigbee2MQTT and Home Assistant
 
-On one SONOFF TRV-ZBT running firmware **1.1.6**, we changed the reported valve opening from **50% → 25% → 75% → 40% → 60% → 80% → 90%**. No intermediate 0% reading appeared between these steps.
+Set a whole percentage from 0 to 100 using a Home Assistant script. On one TRV-ZBT we recorded **50% → 25% → 75% → 40% → 60% → 80% → 90%** without observing a zero between steps. We then verified native feedback on three valves.
 
-The trick was to set the position for the **next** thermostat state, then change the temperature setpoint to make the thermostat enter that state. This worked even when the idle position was higher than the heating position.
+[Import the blueprint](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FNoozz4%2Fsonoff-trv-zbt-valve-control%2Fblob%2Fmain%2Ftrv_zbt_position.yaml) · [Setup](#setup) · [Upgrade from raw feedback](#upgrading-an-existing-installation) · [Test results](#three-device-comparison)
+
+## Native feedback in Zigbee2MQTT 2.15.0
+
+[Zigbee2MQTT 2.15.0](https://github.com/Koenkk/zigbee2mqtt/releases/tag/2.15.0) exposes **`valve_opening`** on the SONOFF **TRV-ZBT** with firmware **1.1.6 or later**. Select the diagnostic **Valve opening** sensor in Home Assistant. The updated blueprint defaults to native feedback. You can use it without a custom MQTT sensor or a periodic polling automation.
+
+| Property | Purpose | Access |
+|---|---|---|
+| `valve_opening` | Opening reported by the TRV, 0–100% | Read only |
+| `heating_valve_position` | Opening to use during heating | Read/write |
+| `idle_valve_position` | Opening to use during idle | Read/write |
+
+The new sensor changes how we check the result. To move the valve, the script still sets the next position and switches the thermostat state.
+
+### Three-device comparison
+
+We tested three TRV-ZBTs on firmware 1.1.6 with Zigbee2MQTT 2.15.0, add-on 2.15.0-1 and zigbee-herdsman-converters 26.149.0. We paused the custom polling automation, tested one valve at a time and restored each thermostat's settings.
+
+| Device | Native before test | Native during heating | Direct read of 0x6040 | Native after closing | After restoring setpoint |
+|---|---:|---:|---:|---:|---:|
+| A | 0% | 17% | 17% | 0% | 100% |
+| B | 0% | 23% | 23% | 0% | 100% |
+| C | 0% | 31% | 31% | 0% | 100% |
+
+All three reported the intermediate value **before** we requested a direct read. They also reported zero after we lowered the setpoint. All three resumed heating at 100% after restoration because the room temperatures were below the restored targets. Restoring settings can lead to a different operating state.
+
+The old Home Assistant sensor already preferred the native value when present. Comparing the two entity cards alone would have been circular. We also read attribute `0x6040` directly and compared settled values. Both methods use the same device attribute. Neither independently measures water flow. During a transition, cached values can briefly disagree.
+
+### Upgrading an existing installation
+
+1. Check that the TRV exposes `valve_opening` and that the diagnostic sensor is enabled. Keep the existing setup until you have a numeric reading.
+2. Pause the old poller for a supervised test. Confirm that at least one opening change and one closure reach the native sensor without a manual read. If reports are missing, restore the poller and investigate before switching.
+3. Re-import the blueprint, edit each script, select the native sensor and explicitly enable **Use native valve_opening**. Update any dashboards, PID logic and automations that still refer to the raw sensor. Re-importing cannot change those entity references for you.
+4. Once feedback works, disable the old poller. Keep the old entities for history or rollback. For three valves polled every five minutes this removes **864 scheduled read requests per day**, plus any separate transition polls. This is a request count, not a battery-life measurement.
+
+**Still using raw feedback?** The previous default was off. If your script relied on the default, explicitly turn **Use native valve_opening** off when re-importing and retain the [raw sensor](#optional-raw-mqtt-sensor). Existing scripts with an explicit false setting keep that choice. Battery Saver remains opt-in.
+
 
 ## Set an opening from Home Assistant
 
 [**Import the script blueprint**](https://my.home-assistant.io/redirect/blueprint_import/?blueprint_url=https%3A%2F%2Fgithub.com%2FNoozz4%2Fsonoff-trv-zbt-valve-control%2Fblob%2Fmain%2Ftrv_zbt_position.yaml) · [Review the YAML](trv_zbt_position.yaml)
 
-**Experimental.** The switching method was tested on one physical TRV. We validated the actions in Home Assistant, simulated both modes locally and ran the Battery Saver sequence with real entity bindings on one TRV-ZBT using raw feedback. Supervise the first run. A nonzero idle position can keep heating the room. A zero command can leave both positions at zero. Settings persist if Home Assistant stops.
+**Experimental.** The alternating sequence and Battery Saver tests below used one physical TRV. The three-device comparison above tested feedback. We validated the actions in Home Assistant, simulated both modes locally and ran the Battery Saver sequence with real entity bindings on one TRV-ZBT using raw feedback. Supervise the first run. A nonzero idle position can keep heating the room. A zero command can leave both positions at zero. Settings persist if Home Assistant stops.
 
 ### Setup
 
 1. Use a SONOFF TRV-ZBT with firmware 1.1.6, Zigbee2MQTT, the Home Assistant MQTT integration and Celsius units. Record your original settings. Disable adaptive control, select manual **Heat** and pause any conflicting automations. Leave the room temperature sensor active.
-2. Enable the **Valve opening** diagnostic sensor if Zigbee2MQTT exposes it. Otherwise create the raw MQTT sensor below. Check that the sensor reports a number from 0 to 100. Do not select either of the two configurable position numbers as feedback.
+2. Use the **Valve opening** diagnostic sensor on Zigbee2MQTT 2.15.0 with supported firmware. If the converter lacks this feature on firmware 1.1.6, see the raw MQTT sensor below. Check that the sensor reports a number from 0 to 100. Do not select either of the two configurable position numbers as feedback.
 3. Import the blueprint and create one script per valve under **Settings → Automations & scenes → Blueprints**. For a manual install, save the YAML as `config/blueprints/script/Noozz4/trv_zbt_position.yaml` and reload scripts.
-4. Select the thermostat, heating position, idle position, smart temperature control and opening sensor for **the same device**. Enter the exact MQTT state topic, for example `zigbee2mqtt/Radiator`. Enable the native option only for the native sensor. A standalone raw sensor cannot be matched to the device automatically.
+4. Select the thermostat, heating position, idle position, smart temperature control and opening sensor for **the same device**. Enter the exact MQTT state topic, for example `zigbee2mqtt/Radiator`. Leave **Use native valve_opening** enabled for the native sensor. Turn it off for raw feedback. A standalone raw sensor cannot be matched to the device automatically.
 5. Choose low and high setpoints comfortably below and above the current room temperature. Allow for thermostat hysteresis. Choose a normal manual setpoint for Release. Save the script and replace the example entity ID below with yours.
 
 ### Battery Saver
@@ -29,7 +65,7 @@ Enable **Battery Saver** when creating or editing the script. It defaults to off
 
 Use reliable, up-to-date feedback. A stale numeric sensor can suppress a needed command. Monitor the first run, especially if using a standalone MQTT sensor. This mode aims to reduce redundant traffic and motion. We have not measured power consumption or battery lifetime.
 
-#### Physical test with the 60-second interval
+#### Physical test with raw feedback and the 60-second interval
 
 These are service calls recorded in the script traces. The installation already polled the opening about 15 seconds after a change of heating state. Independent automation traffic is excluded.
 
@@ -86,11 +122,11 @@ mqtt:
       state_class: measurement
       value_template: >-
         {% set raw = value_json.get('trv_position_raw') %}
-        {% set x = raw.get('24640') if raw is mapping else none %}
+        {% set x = raw.get('valveOpeningRatio', raw.get('24640')) if raw is mapping else none %}
         {{ x if x is number and 0 <= x <= 100 else none }}
 ```
 
-## What we measured
+## Alternating positions on Zigbee2MQTT 2.14.4
 
 - SONOFF **TRV-ZBT**, firmware 1.1.6 (OTA file version 4358), Zigbee2MQTT 2.14.4, Home Assistant, external temperature sensor.
 - Manual heat mode, adaptive control (`smart_temperature_control`) off. The room sensor reported 19.6 °C throughout the alternating test.
@@ -123,7 +159,19 @@ The bold value is the setting written before each transition. Step 6 is particul
 
 ## Reading the valve opening
 
-Check for `valve_opening` in your device exposes. [Zigbee2MQTT converter change #14235](https://github.com/Koenkk/zigbee-herdsman-converters/pull/14235) documents the firmware gate and attribute. Our installed converter lacked that expose, so we used a read request on the MQTT topic `zigbee2mqtt/<friendly_name>/set` with this payload.
+### Native read
+
+For a one-off check, publish the following payload to `zigbee2mqtt/<friendly_name>/get`. Read `valve_opening` on the device state topic `zigbee2mqtt/<friendly_name>`. Replace the topic prefix if yours differs.
+
+```json
+{"valve_opening": ""}
+```
+
+With Battery Saver enabled the script waits for automatic feedback first. It can still issue a fallback read or check the position after Release. Removing periodic polling does not eliminate all reads.
+
+### Legacy raw read
+
+[Converter change #14235](https://github.com/Koenkk/zigbee-herdsman-converters/pull/14235) documents the firmware gate and attribute. Our original 2.14.4 installation lacked the native sensor. To read the attribute directly, publish this payload to `zigbee2mqtt/<friendly_name>/set`.
 
 ```json
 {
@@ -135,14 +183,15 @@ Check for `valve_opening` in your device exposes. [Zigbee2MQTT converter change 
 }
 ```
 
-Read `trv_position_raw["24640"]` from the device state topic after a fresh response. Decimal 24640 is attribute `0x6040`. Accept only numeric values from 0 to 100. Treat missing or invalid values as unknown. Cached MQTT values can be stale. Use short polling intervals only for supervised diagnostics.
+On 2.14.4 we read `trv_position_raw["24640"]`. On 2.15.0 we observed `trv_position_raw.valveOpeningRatio` alongside a cached numeric key. Prefer the named field when both are present. Decimal 24640 is attribute `0x6040`. Accept only numeric values from 0 to 100. Treat missing or invalid values as unknown. Cached MQTT values can be stale. Use short polling intervals only for supervised diagnostics.
 
 ## Comparison tests
 
+- **One percentage point at a time.** With adaptive control off, one valve reported 1 → 2 → 3 → 2 → 1% and 49 → 50 → 51 → 50 → 49%. The return steps from 3 to 2% and from 51 to 50% reused a stored position and needed only a setpoint change. This demonstrates reporting resolution. Mechanical precision and heat output were not measured.
 - **Changing the active setting alone.** During continuous heating, we wrote 10%, 25%, 50%, 75%, 100% and 0%. The reported opening stayed at 100% during each observation window of roughly 13–24 seconds. Even a confirmed 0% setting did not immediately close the valve. Longer delays remain untested.
 - **Returning to closed idle between steps.** With idle set to 0%, separate heating cycles reached 10%, 25%, 50%, 75% and 100%. With the heating position set to 0%, the valve stayed closed and the thermostat remained idle.
 - **Built-in adaptive mode.** In a separate test at 17.8 °C, temperature targets of 18, 19, 21 and 18 °C produced 8%, 49%, 63% and 8% respectively. These are observations from one short run, not a calibration curve.
 
-This is a single-device experiment. It does not establish a guaranteed positioning API, long-term reliability, battery impact or suitability for unattended control. If replicating, please include the exact model, firmware, converter version and the observed transition sequence.
+The control tests used one device. The native feedback comparison used three. These tests do not establish a guaranteed positioning API, long-term reliability, battery impact or suitability for unattended control. If replicating, please include the exact model, firmware, converter version and the observed transition sequence.
 
 [Zigbee2MQTT device reference for SONOFF TRV-ZBT](https://www.zigbee2mqtt.io/devices/TRV-ZBT.html)

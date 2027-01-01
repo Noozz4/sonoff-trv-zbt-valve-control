@@ -1,7 +1,8 @@
 blueprint:
   name: SONOFF TRV-ZBT • Set valve opening
   description: >-
-    Experimental, tested method on firmware 1.1.6. Use manual Heat with adaptive
+    Native feedback by default on Zigbee2MQTT 2.15.0 and TRV-ZBT firmware 1.1.6+.
+    Disable native feedback for legacy raw sensors. Use manual Heat with adaptive
     control off. Select all five entities from the same TRV. A successful command
     leaves the new settings in place, even in idle. Use Release to return to
     standard 100/0 control at your chosen normal temperature. Supervise use.
@@ -25,18 +26,18 @@ blueprint:
       selector:
         entity: {domain: switch}
     opening:
-      name: Reported opening (%) — native valve_opening or raw sensor
+      name: Valve opening (%) — diagnostic sensor
       selector:
         entity: {domain: sensor}
     topic:
       name: Zigbee2MQTT device topic
-      description: Full state topic, e.g. zigbee2mqtt/Radiator. Used only for reading 0x6040.
+      description: Full state topic, e.g. zigbee2mqtt/Radiator. Omit /get and /set. The script adds the suffix for the selected feedback mode.
       selector:
         text: {}
     native:
       name: Use native valve_opening
-      description: Enable for the native Zigbee2MQTT sensor. Leave off for the raw sensor.
-      default: false
+      description: Enable for native /get reads. Turn off for legacy raw 0x6040 reads, including older scripts that used the previous default.
+      default: true
       selector:
         boolean: {}
     battery_saver:
